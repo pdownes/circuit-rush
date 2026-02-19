@@ -1,0 +1,1686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Circuit Rush</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #020510;
+      overflow: hidden;
+      touch-action: none;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    #game-container {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.88.2/phaser.min.js"></script>
+  <script>
+// ============================================================
+// === CONSTANTS & CONFIG ===
+// ============================================================
+const GAME_WIDTH = 400;
+const GAME_HEIGHT = 700;
+const LANE_X = [100, 200, 300]; // x-positions of 3 lane centers
+const LANE_WIDTH = 80;
+
+// Colors
+const COL_BG = 0x050A1A;
+const COL_LANE = 0x1A3A3A;
+const COL_CYAN = 0x00FFFF;
+const COL_ORANGE = 0xFF8C00;
+const COL_MAGENTA = 0xFF00FF;
+const COL_RED = 0xFF3333;
+const COL_DARK_ORANGE = 0xCC4400;
+const COL_YELLOW = 0xFFFF00;
+const COL_PURPLE = 0x9900FF;
+const COL_GREEN = 0x00FF66;
+const COL_BLUE = 0x3399FF;
+const COL_GOLD = 0xFFD700;
+const COL_WHITE = 0xFFFFFF;
+
+// Unit stats
+const UNIT_TYPES = {
+  assault:  { attack: 1.0, hp: 1.0, color: COL_CYAN,    label: 'A' },
+  shield:   { attack: 0.7, hp: 3.0, color: COL_ORANGE,  label: 'S' },
+  blaster:  { attack: 2.5, hp: 0.5, color: COL_MAGENTA, label: 'B' }
+};
+
+// Enemy stats
+const ENEMY_TYPES = {
+  grunt:     { attack: 1.0, hp: 1.0, color: COL_RED,         speed: 1.0 },
+  brute:     { attack: 1.2, hp: 4.0, color: COL_DARK_ORANGE, speed: 0.6 },
+  sniper:    { attack: 0.5, hp: 1.0, color: COL_YELLOW,      speed: 0.8, sniperDmg: 4 },
+  commander: { attack: 1.5, hp: 8.0, color: COL_PURPLE,      speed: 0.7, buff: 0.2 }
+};
+
+// Power-up definitions
+const POWERUP_TYPES = {
+  emp:       { color: 0x00CCFF, label: 'EMP',  desc: 'Stun enemies 2s' },
+  repair:    { color: 0x00FF66, label: 'HEAL', desc: '+20% bots' },
+  strike:    { color: 0xFF3333, label: 'STRK', desc: 'Destroy front row' },
+  overclock: { color: 0xFFD700, label: 'OVCK', desc: '2x attack 5s' }
+};
+
+// Gate types
+const GATE_TYPES = ['multiply', 'add', 'upgrade_shield', 'upgrade_blaster', 'penalty', 'timing'];
+
+// Scroll / gameplay
+const BASE_SCROLL_SPEED = 1.8;
+const LEVEL_LENGTH = 5000; // virtual distance per level
+const GATE_SPAWN_INTERVAL = 800; // virtual distance between gate pairs
+const ENEMY_SPAWN_INTERVAL = 600;
+const POWERUP_SPAWN_INTERVAL = 1500;
+
+// ============================================================
+// === HELPER: Procedural Audio ===
+// ============================================================
+let audioCtx = null;
+function getAudioCtx() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch(e) { return null; }
+  }
+  return audioCtx;
+}
+
+function playTone(freq, duration, type, vol) {
+  const ctx = getAudioCtx();
+  if (!ctx) return;
+  try {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type || 'square';
+    osc.frequency.setValueAtTime(freq, ctx.currentTime);
+    gain.gain.setValueAtTime(vol || 0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + duration);
+  } catch(e) {}
+}
+
+function sfxGatePass()    { playTone(600, 0.1, 'sine', 0.1); setTimeout(() => playTone(900, 0.15, 'sine', 0.1), 60); }
+function sfxBotDeath()    { playTone(150, 0.08, 'sawtooth', 0.06); }
+function sfxPowerupGet()  { playTone(800, 0.08, 'sine', 0.08); setTimeout(() => playTone(1200, 0.12, 'sine', 0.08), 70); }
+function sfxLevelWin()    { [0,80,160,240].forEach((d,i) => setTimeout(() => playTone(500+i*150, 0.2, 'sine', 0.1), d)); }
+function sfxGameOver()    { playTone(400, 0.15, 'sawtooth', 0.1); setTimeout(() => playTone(250, 0.3, 'sawtooth', 0.1), 120); }
+function sfxPenalty()     { playTone(200, 0.15, 'square', 0.08); }
+
+// ============================================================
+// === HELPER: Draw functions for robot textures ===
+// ============================================================
+function createBotTextures(scene) {
+  // Assault bot - cyan rounded square with antenna
+  const gA = scene.make.graphics({ add: false });
+  gA.fillStyle(COL_CYAN, 1);
+  gA.fillRoundedRect(2, 6, 20, 20, 4);
+  gA.fillStyle(0x00CCCC, 1);
+  gA.fillRect(8, 2, 8, 6);
+  gA.fillStyle(COL_WHITE, 1);
+  gA.fillRect(6, 10, 4, 3);
+  gA.fillRect(14, 10, 4, 3);
+  gA.fillStyle(COL_CYAN, 0.8);
+  gA.fillRect(5, 26, 5, 6);
+  gA.fillRect(14, 26, 5, 6);
+  gA.fillStyle(COL_WHITE, 1);
+  gA.fillRect(11, 0, 2, 4);
+  gA.generateTexture('bot_assault', 24, 32);
+  gA.destroy();
+
+  // Shield bot - orange wide hexagonal body with shield
+  const gS = scene.make.graphics({ add: false });
+  gS.fillStyle(COL_ORANGE, 1);
+  gS.fillPoints([
+    { x: 6, y: 4 }, { x: 22, y: 4 }, { x: 28, y: 14 },
+    { x: 22, y: 24 }, { x: 6, y: 24 }, { x: 0, y: 14 }
+  ], true);
+  gS.fillStyle(0xFFAA33, 1);
+  gS.fillRect(8, 8, 12, 4);
+  gS.fillStyle(COL_WHITE, 1);
+  gS.fillRect(8, 9, 4, 3);
+  gS.fillRect(16, 9, 4, 3);
+  gS.lineStyle(3, COL_WHITE, 0.6);
+  gS.strokeRect(2, 6, 6, 16);
+  gS.fillStyle(COL_ORANGE, 0.8);
+  gS.fillRect(7, 24, 5, 6);
+  gS.fillRect(16, 24, 5, 6);
+  gS.generateTexture('bot_shield', 30, 32);
+  gS.destroy();
+
+  // Blaster bot - magenta tall body with cannon arm
+  const gB = scene.make.graphics({ add: false });
+  gB.fillStyle(COL_MAGENTA, 1);
+  gB.fillRect(4, 4, 14, 24);
+  gB.fillStyle(0xCC00CC, 1);
+  gB.fillRect(6, 2, 10, 6);
+  gB.fillStyle(COL_WHITE, 1);
+  gB.fillRect(7, 5, 3, 3);
+  gB.fillRect(12, 5, 3, 3);
+  gB.fillStyle(0xFF44FF, 1);
+  gB.fillRect(18, 8, 8, 6);
+  gB.fillRect(24, 6, 4, 10);
+  gB.fillStyle(COL_MAGENTA, 0.8);
+  gB.fillRect(6, 28, 4, 6);
+  gB.fillRect(12, 28, 4, 6);
+  gB.generateTexture('bot_blaster', 30, 34);
+  gB.destroy();
+
+  // Enemy grunt - red jagged body
+  const gG = scene.make.graphics({ add: false });
+  gG.fillStyle(COL_RED, 1);
+  gG.fillRect(3, 8, 18, 18);
+  gG.fillStyle(0xCC0000, 1);
+  gG.fillPoints([
+    { x: 4, y: 8 }, { x: 8, y: 0 }, { x: 12, y: 6 },
+    { x: 16, y: 0 }, { x: 20, y: 8 }
+  ], true);
+  gG.fillStyle(COL_YELLOW, 1);
+  gG.fillRect(6, 12, 4, 4);
+  gG.fillRect(14, 12, 4, 4);
+  gG.fillStyle(COL_RED, 0.8);
+  gG.fillRect(5, 26, 5, 5);
+  gG.fillRect(14, 26, 5, 5);
+  gG.generateTexture('enemy_grunt', 24, 32);
+  gG.destroy();
+
+  // Enemy brute - wider, darker
+  const gBr = scene.make.graphics({ add: false });
+  gBr.fillStyle(COL_DARK_ORANGE, 1);
+  gBr.fillRect(2, 6, 28, 22);
+  gBr.fillStyle(0x993300, 1);
+  gBr.fillRect(6, 2, 20, 8);
+  gBr.fillStyle(COL_YELLOW, 1);
+  gBr.fillRect(8, 5, 5, 4);
+  gBr.fillRect(19, 5, 5, 4);
+  gBr.fillStyle(COL_DARK_ORANGE, 0.8);
+  gBr.fillRect(5, 28, 7, 6);
+  gBr.fillRect(20, 28, 7, 6);
+  gBr.generateTexture('enemy_brute', 32, 34);
+  gBr.destroy();
+
+  // Enemy sniper - yellow, thin
+  const gSn = scene.make.graphics({ add: false });
+  gSn.fillStyle(COL_YELLOW, 1);
+  gSn.fillRect(6, 6, 12, 20);
+  gSn.fillStyle(0xCCCC00, 1);
+  gSn.fillRect(8, 2, 8, 6);
+  gSn.fillStyle(COL_RED, 1);
+  gSn.fillRect(9, 4, 3, 3);
+  gSn.fillRect(14, 4, 3, 3);
+  gSn.fillStyle(COL_YELLOW, 0.8);
+  gSn.fillRect(2, 10, 6, 4);
+  gSn.fillRect(16, 10, 8, 4);
+  gSn.fillRect(22, 8, 4, 8);
+  gSn.fillRect(7, 26, 4, 5);
+  gSn.fillRect(14, 26, 4, 5);
+  gSn.generateTexture('enemy_sniper', 28, 32);
+  gSn.destroy();
+
+  // Enemy commander - purple with crown
+  const gCm = scene.make.graphics({ add: false });
+  gCm.fillStyle(COL_PURPLE, 1);
+  gCm.fillRect(4, 10, 22, 18);
+  gCm.fillStyle(0x7700CC, 1);
+  gCm.fillRect(6, 6, 18, 8);
+  gCm.fillStyle(COL_GOLD, 1);
+  gCm.fillPoints([
+    { x: 6, y: 6 }, { x: 8, y: 0 }, { x: 11, y: 5 },
+    { x: 15, y: 0 }, { x: 19, y: 5 }, { x: 22, y: 0 }, { x: 24, y: 6 }
+  ], true);
+  gCm.fillStyle(COL_WHITE, 1);
+  gCm.fillRect(8, 12, 5, 4);
+  gCm.fillRect(17, 12, 5, 4);
+  gCm.fillStyle(COL_PURPLE, 0.8);
+  gCm.fillRect(7, 28, 5, 6);
+  gCm.fillRect(18, 28, 5, 6);
+  gCm.generateTexture('enemy_commander', 30, 34);
+  gCm.destroy();
+}
+
+// ============================================================
+// === SCENE: Menu ===
+// ============================================================
+class MenuScene extends Phaser.Scene {
+  constructor() { super({ key: 'MenuScene' }); }
+
+  create() {
+    // Background
+    this.cameras.main.setBackgroundColor(COL_BG);
+
+    // Scrolling grid background effect
+    this.gridY = 0;
+    const bg = this.add.graphics();
+    this.bgGraphics = bg;
+    this.drawGrid(bg);
+
+    // Title
+    this.add.text(GAME_WIDTH / 2, 140, 'CIRCUIT', {
+      fontSize: '52px', fontFamily: 'monospace', color: '#00FFFF',
+      fontStyle: 'bold', stroke: '#003333', strokeThickness: 4
+    }).setOrigin(0.5);
+
+    this.add.text(GAME_WIDTH / 2, 200, 'RUSH', {
+      fontSize: '64px', fontFamily: 'monospace', color: '#FF00FF',
+      fontStyle: 'bold', stroke: '#330033', strokeThickness: 4
+    }).setOrigin(0.5);
+
+    // Subtitle
+    this.add.text(GAME_WIDTH / 2, 260, 'Cyberpunk Crowd Runner', {
+      fontSize: '14px', fontFamily: 'monospace', color: '#888888'
+    }).setOrigin(0.5);
+
+    // Instructions
+    const instructions = [
+      'Tap left/right to switch lanes',
+      'Pass through gates to grow your army',
+      'Double-tap to use power-ups',
+      'Destroy the enemy base to win!'
+    ];
+    instructions.forEach((txt, i) => {
+      this.add.text(GAME_WIDTH / 2, 340 + i * 28, txt, {
+        fontSize: '13px', fontFamily: 'monospace', color: '#66AAAA'
+      }).setOrigin(0.5);
+    });
+
+    // Start button
+    const btnBg = this.add.graphics();
+    btnBg.fillStyle(COL_CYAN, 0.2);
+    btnBg.fillRoundedRect(GAME_WIDTH / 2 - 90, 500, 180, 55, 10);
+    btnBg.lineStyle(2, COL_CYAN, 1);
+    btnBg.strokeRoundedRect(GAME_WIDTH / 2 - 90, 500, 180, 55, 10);
+
+    const startBtn = this.add.text(GAME_WIDTH / 2, 527, '[ START ]', {
+      fontSize: '26px', fontFamily: 'monospace', color: '#00FFFF',
+      fontStyle: 'bold'
+    }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+
+    startBtn.on('pointerdown', () => {
+      this.scene.start('GameScene', { level: 1 });
+    });
+
+    // Pulse animation on button
+    this.tweens.add({
+      targets: startBtn, alpha: 0.5, duration: 800,
+      yoyo: true, repeat: -1, ease: 'Sine.easeInOut'
+    });
+
+    // Keyboard shortcut
+    this.input.keyboard.on('keydown-SPACE', () => {
+      this.scene.start('GameScene', { level: 1 });
+    });
+
+    // Version
+    this.add.text(GAME_WIDTH / 2, 660, 'v1.0 — Arrow keys + Space on desktop', {
+      fontSize: '10px', fontFamily: 'monospace', color: '#444444'
+    }).setOrigin(0.5);
+  }
+
+  drawGrid(g) {
+    g.clear();
+    g.lineStyle(1, COL_LANE, 0.15);
+    for (let x = 0; x < GAME_WIDTH; x += 40) {
+      g.lineBetween(x, 0, x, GAME_HEIGHT);
+    }
+    for (let y = -40; y < GAME_HEIGHT + 40; y += 40) {
+      const yy = ((y + this.gridY) % (GAME_HEIGHT + 40)) - 40;
+      g.lineBetween(0, yy, GAME_WIDTH, yy);
+    }
+  }
+
+  update(time, delta) {
+    this.gridY = (this.gridY + 0.3) % 40;
+    this.drawGrid(this.bgGraphics);
+  }
+}
+
+// ============================================================
+// === SCENE: Game ===
+// ============================================================
+class GameScene extends Phaser.Scene {
+  constructor() { super({ key: 'GameScene' }); }
+
+  init(data) {
+    this.level = data.level || 1;
+    // Carry forward bot counts if provided
+    this.initAssault = data.assault || 10;
+    this.initShield = data.shield || 0;
+    this.initBlaster = data.blaster || 0;
+  }
+
+  create() {
+    this.cameras.main.setBackgroundColor(COL_BG);
+
+    // Create bot textures
+    createBotTextures(this);
+
+    // --- Game state ---
+    this.player = {
+      lane: 1, // 0, 1, 2
+      assault: this.initAssault,
+      shield: this.initShield,
+      blaster: this.initBlaster,
+      get total() { return this.assault + this.shield + this.blaster; }
+    };
+
+    this.scrollSpeed = BASE_SCROLL_SPEED + (this.level - 1) * 0.2;
+    this.distanceTraveled = 0;
+    this.levelLength = LEVEL_LENGTH + (this.level - 1) * 800;
+    this.nextGateDistance = 400;
+    this.nextEnemyDistance = 300;
+    this.nextPowerupDistance = 700;
+    this.gameOver = false;
+    this.levelComplete = false;
+    this.heldPowerup = null;
+    this.overclockActive = false;
+    this.overclockTimer = null;
+    this.empActive = false;
+    this.combatCooldown = 0;
+
+    // Stats tracking
+    this.stats = { gatesHit: 0, timingGatesHit: 0, timingGatesTotal: 0, enemiesDefeated: 0 };
+
+    // --- Background grid ---
+    this.gridOffset = 0;
+    this.bgGraphics = this.add.graphics();
+
+    // --- Lane lines ---
+    this.laneGraphics = this.add.graphics();
+    this.drawLanes();
+
+    // --- Game object groups ---
+    this.gates = [];
+    this.enemies = [];
+    this.powerups = [];
+    this.particles = [];
+
+    // --- Player visual ---
+    this.playerContainer = this.add.container(LANE_X[this.player.lane], 580);
+    this.playerSquadGfx = this.add.graphics();
+    this.playerContainer.add(this.playerSquadGfx);
+    this.playerCountText = this.add.text(0, -28, '', {
+      fontSize: '16px', fontFamily: 'monospace', color: '#FFFFFF',
+      fontStyle: 'bold', stroke: '#000000', strokeThickness: 3
+    }).setOrigin(0.5);
+    this.playerContainer.add(this.playerCountText);
+    this.drawPlayerSquad();
+
+    // Bot sprites in cluster
+    this.botSprites = [];
+    this.updateBotSprites();
+
+    // --- Enemy base (spawns when close to end) ---
+    this.enemyBase = null;
+    this.enemyBaseSpawned = false;
+
+    // --- HUD ---
+    this.createHUD();
+
+    // --- Input ---
+    this.setupInput();
+
+    // --- Difficulty config ---
+    this.diffConfig = {
+      timingSpeed: 1.0 + (this.level - 1) * 0.3,
+      enemyCountMul: 1.0 + (this.level - 1) * 0.4,
+      sniperChance: Math.min(0.05 + (this.level - 1) * 0.05, 0.3),
+      commanderChance: Math.min((this.level - 2) * 0.04, 0.15),
+      penaltyChance: Math.min(0.1 + (this.level - 1) * 0.05, 0.35),
+      bruteChance: Math.min(0.1 + (this.level - 1) * 0.08, 0.4)
+    };
+  }
+
+  // --- Drawing helpers ---
+  drawGrid() {
+    const g = this.bgGraphics;
+    g.clear();
+    g.lineStyle(1, COL_LANE, 0.08);
+    for (let x = 0; x < GAME_WIDTH; x += 40) {
+      g.lineBetween(x, 0, x, GAME_HEIGHT);
+    }
+    for (let baseY = -40; baseY < GAME_HEIGHT + 80; baseY += 40) {
+      const yy = ((baseY + this.gridOffset) % (GAME_HEIGHT + 80)) - 40;
+      g.lineBetween(0, yy, GAME_WIDTH, yy);
+    }
+    // Floor glow lines (parallax faster)
+    g.lineStyle(1, COL_CYAN, 0.03);
+    for (let baseY = -20; baseY < GAME_HEIGHT + 40; baseY += 20) {
+      const yy = ((baseY + this.gridOffset * 1.5) % (GAME_HEIGHT + 40)) - 20;
+      g.lineBetween(60, yy, 340, yy);
+    }
+  }
+
+  drawLanes() {
+    const g = this.laneGraphics;
+    g.clear();
+    g.lineStyle(2, COL_LANE, 0.4);
+    g.lineBetween(50, 0, 50, GAME_HEIGHT);
+    g.lineBetween(150, 0, 150, GAME_HEIGHT);
+    g.lineBetween(250, 0, 250, GAME_HEIGHT);
+    g.lineBetween(350, 0, 350, GAME_HEIGHT);
+    // Lane center dots
+    g.fillStyle(COL_LANE, 0.2);
+    for (let lane = 0; lane < 3; lane++) {
+      for (let y = 0; y < GAME_HEIGHT; y += 60) {
+        const yy = ((y + this.gridOffset * 0.5) % GAME_HEIGHT);
+        g.fillCircle(LANE_X[lane], yy, 2);
+      }
+    }
+  }
+
+  drawPlayerSquad() {
+    const g = this.playerSquadGfx;
+    g.clear();
+    const total = this.player.total;
+    if (total <= 0) return;
+
+    // Glow
+    g.fillStyle(COL_CYAN, 0.08);
+    g.fillCircle(0, 0, 30 + Math.min(total, 50) * 0.3);
+
+    // Platform
+    g.fillStyle(COL_CYAN, 0.15);
+    g.fillRoundedRect(-25, -18, 50, 36, 8);
+
+    this.playerCountText.setText('x' + total);
+  }
+
+  updateBotSprites() {
+    // Remove old sprites
+    this.botSprites.forEach(s => s.destroy());
+    this.botSprites = [];
+
+    const total = this.player.total;
+    if (total <= 0) return;
+
+    // Show a few representative bot sprites in the cluster (up to 6)
+    const showCount = Math.min(total, 6);
+    const types = [];
+    // Proportional representation
+    if (this.player.assault > 0) types.push({ key: 'bot_assault', count: this.player.assault });
+    if (this.player.shield > 0) types.push({ key: 'bot_shield', count: this.player.shield });
+    if (this.player.blaster > 0) types.push({ key: 'bot_blaster', count: this.player.blaster });
+
+    let placed = 0;
+    const positions = [
+      { x: 0, y: -4 }, { x: -14, y: 4 }, { x: 14, y: 4 },
+      { x: -8, y: -12 }, { x: 8, y: -12 }, { x: 0, y: 10 }
+    ];
+
+    for (const t of types) {
+      const share = Math.max(1, Math.round((t.count / total) * showCount));
+      for (let i = 0; i < share && placed < showCount; i++) {
+        const pos = positions[placed];
+        const sprite = this.add.image(pos.x, pos.y, t.key).setScale(0.7);
+        this.playerContainer.add(sprite);
+        this.botSprites.push(sprite);
+        placed++;
+      }
+    }
+  }
+
+  // --- HUD ---
+  createHUD() {
+    // Top panel background
+    this.hudBg = this.add.graphics();
+    this.hudBg.fillStyle(0x000000, 0.6);
+    this.hudBg.fillRect(0, 0, GAME_WIDTH, 72);
+    this.hudBg.setScrollFactor(0).setDepth(100);
+
+    this.hudLevelText = this.add.text(10, 8, '', {
+      fontSize: '15px', fontFamily: 'monospace', color: '#AAAAAA'
+    }).setDepth(101);
+
+    this.hudBotText = this.add.text(GAME_WIDTH - 10, 8, '', {
+      fontSize: '15px', fontFamily: 'monospace', color: '#FFFFFF',
+      fontStyle: 'bold'
+    }).setOrigin(1, 0).setDepth(101);
+
+    this.hudTypeBreakdown = this.add.text(10, 30, '', {
+      fontSize: '12px', fontFamily: 'monospace', color: '#88CCCC'
+    }).setDepth(101);
+
+    this.hudPowerupText = this.add.text(10, 50, '[ -- empty -- ]', {
+      fontSize: '12px', fontFamily: 'monospace', color: '#555555'
+    }).setDepth(101);
+
+    // Bottom progress bar
+    this.progressBg = this.add.graphics().setDepth(100);
+    this.progressBg.fillStyle(0x000000, 0.6);
+    this.progressBg.fillRect(0, GAME_HEIGHT - 20, GAME_WIDTH, 20);
+
+    this.progressBar = this.add.graphics().setDepth(101);
+    this.progressText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT - 10, '', {
+      fontSize: '10px', fontFamily: 'monospace', color: '#AAAAAA'
+    }).setOrigin(0.5).setDepth(101);
+
+    this.updateHUD();
+  }
+
+  updateHUD() {
+    this.hudLevelText.setText('Level ' + this.level);
+    this.hudBotText.setText('Bots: x' + this.player.total);
+
+    let breakdown = '';
+    if (this.player.assault > 0) breakdown += '[A:' + this.player.assault + '] ';
+    if (this.player.shield > 0) breakdown += '[S:' + this.player.shield + '] ';
+    if (this.player.blaster > 0) breakdown += '[B:' + this.player.blaster + '] ';
+    this.hudTypeBreakdown.setText(breakdown);
+
+    if (this.heldPowerup) {
+      const pu = POWERUP_TYPES[this.heldPowerup];
+      this.hudPowerupText.setText('[ ' + pu.label + ': ' + pu.desc + ' ] (2x tap)');
+      this.hudPowerupText.setColor('#' + pu.color.toString(16).padStart(6, '0'));
+    } else {
+      this.hudPowerupText.setText('[ -- empty -- ]');
+      this.hudPowerupText.setColor('#555555');
+    }
+
+    // Progress bar
+    const progress = Math.min(this.distanceTraveled / this.levelLength, 1);
+    this.progressBar.clear();
+    this.progressBar.fillStyle(COL_CYAN, 0.3);
+    this.progressBar.fillRect(10, GAME_HEIGHT - 16, (GAME_WIDTH - 20) * progress, 12);
+    this.progressBar.lineStyle(1, COL_CYAN, 0.5);
+    this.progressBar.strokeRect(10, GAME_HEIGHT - 16, GAME_WIDTH - 20, 12);
+    this.progressText.setText(Math.floor(progress * 100) + '%');
+
+    this.drawPlayerSquad();
+  }
+
+  // --- Input ---
+  setupInput() {
+    this.lastTapTime = 0;
+    this.doubleTapThreshold = 350; // ms
+
+    this.input.on('pointerdown', (pointer) => {
+      if (this.gameOver || this.levelComplete) return;
+
+      const now = Date.now();
+      const dt = now - this.lastTapTime;
+
+      if (dt < this.doubleTapThreshold) {
+        // Double tap - activate power-up
+        this.activatePowerup();
+        this.lastTapTime = 0;
+        return;
+      }
+
+      this.lastTapTime = now;
+
+      // Single tap - lane switch
+      if (pointer.x < GAME_WIDTH / 2) {
+        this.switchLane(-1);
+      } else {
+        this.switchLane(1);
+      }
+    });
+
+    // Keyboard
+    this.input.keyboard.on('keydown-LEFT', () => {
+      if (!this.gameOver && !this.levelComplete) this.switchLane(-1);
+    });
+    this.input.keyboard.on('keydown-RIGHT', () => {
+      if (!this.gameOver && !this.levelComplete) this.switchLane(1);
+    });
+    this.input.keyboard.on('keydown-SPACE', () => {
+      if (!this.gameOver && !this.levelComplete) this.activatePowerup();
+    });
+  }
+
+  switchLane(dir) {
+    const newLane = Phaser.Math.Clamp(this.player.lane + dir, 0, 2);
+    if (newLane === this.player.lane) return;
+    this.player.lane = newLane;
+    this.tweens.add({
+      targets: this.playerContainer,
+      x: LANE_X[newLane],
+      duration: 120,
+      ease: 'Power2'
+    });
+  }
+
+  // --- Power-up activation ---
+  activatePowerup() {
+    if (!this.heldPowerup) return;
+
+    const type = this.heldPowerup;
+    this.heldPowerup = null;
+    sfxPowerupGet();
+
+    switch (type) {
+      case 'emp':
+        this.empActive = true;
+        // Flash effect
+        this.cameras.main.flash(200, 0, 200, 255, true);
+        this.time.delayedCall(2000, () => { this.empActive = false; });
+        break;
+
+      case 'repair': {
+        const bonus = Math.max(2, Math.ceil(this.player.total * 0.2));
+        this.player.assault += bonus;
+        this.spawnFloatingText(this.playerContainer.x, this.playerContainer.y - 40,
+          '+' + bonus, '#00FF66');
+        this.updateBotSprites();
+        break;
+      }
+
+      case 'strike':
+        // Destroy front row enemies
+        this.cameras.main.shake(200, 0.01);
+        for (const e of this.enemies) {
+          if (e.active && e.y < 300) {
+            e.count = Math.max(0, e.count - Math.ceil(e.count * 0.6));
+            if (e.count <= 0) {
+              e.active = false;
+              this.stats.enemiesDefeated++;
+            }
+          }
+        }
+        break;
+
+      case 'overclock':
+        this.overclockActive = true;
+        // Gold flash
+        this.cameras.main.flash(200, 255, 215, 0, true);
+        if (this.overclockTimer) this.overclockTimer.remove();
+        this.overclockTimer = this.time.delayedCall(5000, () => {
+          this.overclockActive = false;
+        });
+        break;
+    }
+
+    this.updateHUD();
+  }
+
+  // --- Gate spawning ---
+  spawnGatePair() {
+    // Decide gate pair - place gates in 2 of the 3 lanes
+    const lanes = Phaser.Utils.Array.Shuffle([0, 1, 2]);
+    const gateLanes = [lanes[0], lanes[1]];
+
+    // Choose gate types
+    const types = [];
+    for (let i = 0; i < 2; i++) {
+      const roll = Math.random();
+      if (roll < this.diffConfig.penaltyChance) {
+        types.push(this.makePenaltyGate());
+      } else if (roll < this.diffConfig.penaltyChance + 0.15) {
+        types.push(this.makeTimingGate());
+      } else if (roll < 0.5) {
+        types.push(this.makeMultiplyGate());
+      } else if (roll < 0.75) {
+        types.push(this.makeAddGate());
+      } else {
+        types.push(this.makeUpgradeGate());
+      }
+    }
+
+    // Ensure at least one good gate
+    const hasGood = types.some(t => t.type !== 'penalty');
+    if (!hasGood) types[0] = this.makeMultiplyGate();
+
+    for (let i = 0; i < 2; i++) {
+      this.createGate(gateLanes[i], types[i]);
+    }
+  }
+
+  makeMultiplyGate() {
+    const val = Math.random() < 0.4 ? 3 : 2;
+    return { type: 'multiply', value: val, color: COL_GREEN, label: 'x' + val };
+  }
+
+  makeAddGate() {
+    const val = Phaser.Math.Between(5, 15 + this.level * 3);
+    return { type: 'add', value: val, color: COL_BLUE, label: '+' + val };
+  }
+
+  makeUpgradeGate() {
+    const isShield = Math.random() < 0.5;
+    return {
+      type: isShield ? 'upgrade_shield' : 'upgrade_blaster',
+      value: 0.3,
+      color: COL_PURPLE,
+      label: isShield ? 'A>S' : 'A>B'
+    };
+  }
+
+  makePenaltyGate() {
+    if (Math.random() < 0.5) {
+      return { type: 'penalty_div', value: 2, color: COL_RED, label: '/2' };
+    } else {
+      const val = Phaser.Math.Between(5, 10 + this.level * 2);
+      return { type: 'penalty_sub', value: val, color: COL_RED, label: '-' + val };
+    }
+  }
+
+  makeTimingGate() {
+    const bonus = Math.random() < 0.5 ? { type: 'timing_mul', value: 3 } : { type: 'timing_add', value: 20 + this.level * 5 };
+    return {
+      ...bonus,
+      isTiming: true,
+      color: COL_GOLD,
+      label: bonus.type === 'timing_mul' ? 'x3?' : '+' + bonus.value + '?',
+      sweepPos: 0,
+      sweepDir: 1
+    };
+  }
+
+  createGate(lane, config) {
+    const container = this.add.container(LANE_X[lane], -40);
+
+    // Gate arch
+    const gfx = this.add.graphics();
+    gfx.lineStyle(3, config.color, 0.9);
+    gfx.strokeRoundedRect(-35, -20, 70, 40, 8);
+    gfx.fillStyle(config.color, 0.15);
+    gfx.fillRoundedRect(-35, -20, 70, 40, 8);
+    container.add(gfx);
+
+    // Label
+    const label = this.add.text(0, -2, config.label, {
+      fontSize: '18px', fontFamily: 'monospace', fontStyle: 'bold',
+      color: '#' + config.color.toString(16).padStart(6, '0'),
+      stroke: '#000000', strokeThickness: 2
+    }).setOrigin(0.5);
+    container.add(label);
+
+    // Timing gate sweep bar
+    let sweepGfx = null;
+    if (config.isTiming) {
+      sweepGfx = this.add.graphics();
+      container.add(sweepGfx);
+      this.stats.timingGatesTotal++;
+    }
+
+    const gate = {
+      container, lane, config, active: true, y: -40,
+      sweepGfx, sweepPos: 0, sweepDir: 1, passed: false
+    };
+    this.gates.push(gate);
+  }
+
+  // --- Enemy spawning ---
+  spawnEnemySquad() {
+    const lane = Phaser.Math.Between(0, 2);
+    const baseCount = Math.floor(3 + this.level * 2 + Math.random() * this.level * this.diffConfig.enemyCountMul);
+
+    let enemyType = 'grunt';
+    const roll = Math.random();
+    if (roll < this.diffConfig.commanderChance) {
+      enemyType = 'commander';
+    } else if (roll < this.diffConfig.commanderChance + this.diffConfig.sniperChance) {
+      enemyType = 'sniper';
+    } else if (roll < this.diffConfig.commanderChance + this.diffConfig.sniperChance + this.diffConfig.bruteChance) {
+      enemyType = 'brute';
+    }
+
+    const typeData = ENEMY_TYPES[enemyType];
+    const count = enemyType === 'commander' ? 1 : (enemyType === 'brute' ? Math.max(1, Math.floor(baseCount * 0.5)) : baseCount);
+
+    const container = this.add.container(LANE_X[lane], -40);
+
+    // Enemy visual
+    const gfx = this.add.graphics();
+    gfx.fillStyle(typeData.color, 0.15);
+    gfx.fillCircle(0, 0, 25);
+    container.add(gfx);
+
+    // Enemy sprite
+    const textureKey = 'enemy_' + enemyType;
+    const sprite = this.add.image(0, 0, textureKey).setScale(0.9);
+    container.add(sprite);
+
+    // Count badge
+    const badge = this.add.text(0, 22, 'x' + count, {
+      fontSize: '13px', fontFamily: 'monospace', color: '#FFFFFF',
+      fontStyle: 'bold', stroke: '#000000', strokeThickness: 3
+    }).setOrigin(0.5);
+    container.add(badge);
+
+    // Sniper charge indicator
+    let chargeGfx = null;
+    if (enemyType === 'sniper') {
+      chargeGfx = this.add.graphics();
+      container.add(chargeGfx);
+    }
+
+    // Commander aura
+    let auraGfx = null;
+    if (enemyType === 'commander') {
+      auraGfx = this.add.graphics();
+      container.add(auraGfx);
+    }
+
+    const enemy = {
+      container, lane, type: enemyType, typeData,
+      count, maxCount: count, hp: typeData.hp * count,
+      active: true, y: -40, badge,
+      speed: typeData.speed * this.scrollSpeed * 0.5,
+      chargeGfx, chargeTime: 0, chargeReady: false,
+      sniperCooldown: 3000,
+      auraGfx
+    };
+    this.enemies.push(enemy);
+  }
+
+  // --- Power-up pickup spawning ---
+  spawnPowerupPickup() {
+    const lane = Phaser.Math.Between(0, 2);
+    const types = Object.keys(POWERUP_TYPES);
+    const type = types[Phaser.Math.Between(0, types.length - 1)];
+    const puData = POWERUP_TYPES[type];
+
+    const container = this.add.container(LANE_X[lane], -30);
+
+    // Hexagonal icon
+    const gfx = this.add.graphics();
+    const r = 16;
+    const points = [];
+    for (let i = 0; i < 6; i++) {
+      const angle = (Math.PI / 3) * i - Math.PI / 6;
+      points.push({ x: Math.cos(angle) * r, y: Math.sin(angle) * r });
+    }
+    gfx.fillStyle(puData.color, 0.3);
+    gfx.fillPoints(points, true);
+    gfx.lineStyle(2, puData.color, 0.9);
+    gfx.strokePoints(points, true);
+    container.add(gfx);
+
+    const label = this.add.text(0, 0, puData.label.substring(0, 3), {
+      fontSize: '9px', fontFamily: 'monospace', color: '#FFFFFF',
+      fontStyle: 'bold'
+    }).setOrigin(0.5);
+    container.add(label);
+
+    // Float animation
+    this.tweens.add({
+      targets: container, y: container.y - 5, duration: 600,
+      yoyo: true, repeat: -1, ease: 'Sine.easeInOut'
+    });
+
+    const pickup = {
+      container, lane, type, active: true, y: -30
+    };
+    this.powerups.push(pickup);
+  }
+
+  // --- Combat resolution ---
+  resolveCombat(enemy) {
+    const atkMul = this.overclockActive ? 2.0 : 1.0;
+
+    // Check for commander buff on enemies
+    let enemyBuff = 1.0;
+    for (const e of this.enemies) {
+      if (e.active && e.type === 'commander' && e !== enemy) {
+        const dist = Math.abs(e.y - enemy.y);
+        if (dist < 100 && e.lane === enemy.lane) {
+          enemyBuff += ENEMY_TYPES.commander.buff;
+        }
+      }
+    }
+
+    // Player attack power
+    const playerAtk = (
+      this.player.assault * UNIT_TYPES.assault.attack +
+      this.player.shield * UNIT_TYPES.shield.attack +
+      this.player.blaster * UNIT_TYPES.blaster.attack
+    ) * atkMul;
+
+    // Enemy attack power
+    const enemyAtk = enemy.count * enemy.typeData.attack * enemyBuff;
+
+    // Damage exchange (per frame, scaled)
+    const dmgScale = 0.15; // combat speed factor
+    const dmgToEnemy = playerAtk * dmgScale;
+    const dmgToPlayer = enemyAtk * dmgScale;
+
+    // Apply damage to enemy
+    enemy.hp -= dmgToEnemy;
+    if (enemy.hp <= 0) {
+      enemy.count = 0;
+      enemy.active = false;
+      this.stats.enemiesDefeated++;
+      enemy.badge.setText('x0');
+      this.spawnDeathParticles(enemy.container.x, enemy.container.y, enemy.typeData.color);
+      sfxBotDeath();
+      return;
+    }
+    enemy.count = Math.max(0, Math.ceil(enemy.hp / enemy.typeData.hp));
+    enemy.badge.setText('x' + enemy.count);
+
+    // Apply damage to player - distribute proportionally
+    const totalHP = this.player.assault * UNIT_TYPES.assault.hp +
+                    this.player.shield * UNIT_TYPES.shield.hp +
+                    this.player.blaster * UNIT_TYPES.blaster.hp;
+
+    if (totalHP <= 0) return;
+
+    const hpLost = dmgToPlayer;
+    const frac = hpLost / totalHP;
+
+    if (frac >= 1) {
+      this.player.assault = 0;
+      this.player.shield = 0;
+      this.player.blaster = 0;
+    } else {
+      // Lose units proportionally, assault takes damage first
+      const assaultLoss = Math.ceil(this.player.assault * frac * (1 / UNIT_TYPES.assault.hp));
+      const shieldLoss = Math.ceil(this.player.shield * frac * (1 / UNIT_TYPES.shield.hp) * 0.5);
+      const blasterLoss = Math.ceil(this.player.blaster * frac * (1 / UNIT_TYPES.blaster.hp));
+
+      this.player.assault = Math.max(0, this.player.assault - assaultLoss);
+      this.player.shield = Math.max(0, this.player.shield - shieldLoss);
+      this.player.blaster = Math.max(0, this.player.blaster - blasterLoss);
+    }
+
+    if (this.player.total <= 0) {
+      this.triggerGameOver();
+    } else {
+      this.updateBotSprites();
+    }
+  }
+
+  // --- Gate effects ---
+  applyGateEffect(gate) {
+    const config = gate.config;
+    gate.passed = true;
+    this.stats.gatesHit++;
+
+    if (config.isTiming) {
+      // Check timing
+      const sweetSpot = Math.abs(gate.sweepPos - 0.5);
+      let effectiveness;
+      if (sweetSpot < 0.1) {
+        effectiveness = 1.0; // Perfect
+        this.stats.timingGatesHit++;
+        this.spawnFloatingText(gate.container.x, gate.container.y, 'PERFECT!', '#FFD700');
+      } else if (sweetSpot < 0.25) {
+        effectiveness = 0.6; // Good
+        this.spawnFloatingText(gate.container.x, gate.container.y, 'GOOD', '#FFAA00');
+      } else {
+        effectiveness = 0.2; // Poor
+        this.spawnFloatingText(gate.container.x, gate.container.y, 'POOR', '#FF6600');
+      }
+
+      if (config.type === 'timing_mul') {
+        const mul = 1 + (config.value - 1) * effectiveness;
+        this.player.assault = Math.floor(this.player.assault * mul);
+        this.player.shield = Math.floor(this.player.shield * mul);
+        this.player.blaster = Math.floor(this.player.blaster * mul);
+      } else {
+        const bonus = Math.floor(config.value * effectiveness);
+        this.player.assault += bonus;
+      }
+      sfxGatePass();
+    } else {
+      switch (config.type) {
+        case 'multiply':
+          this.player.assault = Math.floor(this.player.assault * config.value);
+          this.player.shield = Math.floor(this.player.shield * config.value);
+          this.player.blaster = Math.floor(this.player.blaster * config.value);
+          this.spawnFloatingText(gate.container.x, gate.container.y, config.label, '#00FF66');
+          sfxGatePass();
+          break;
+
+        case 'add':
+          this.player.assault += config.value;
+          this.spawnFloatingText(gate.container.x, gate.container.y, config.label, '#3399FF');
+          sfxGatePass();
+          break;
+
+        case 'upgrade_shield': {
+          const convert = Math.floor(this.player.assault * config.value);
+          if (convert > 0) {
+            this.player.assault -= convert;
+            this.player.shield += convert;
+          }
+          this.spawnFloatingText(gate.container.x, gate.container.y, 'SHIELD UP', '#FF8C00');
+          sfxGatePass();
+          break;
+        }
+
+        case 'upgrade_blaster': {
+          const convert = Math.floor(this.player.assault * config.value);
+          if (convert > 0) {
+            this.player.assault -= convert;
+            this.player.blaster += convert;
+          }
+          this.spawnFloatingText(gate.container.x, gate.container.y, 'BLAST UP', '#FF00FF');
+          sfxGatePass();
+          break;
+        }
+
+        case 'penalty_div':
+          this.player.assault = Math.max(1, Math.ceil(this.player.assault / config.value));
+          this.player.shield = Math.ceil(this.player.shield / config.value);
+          this.player.blaster = Math.ceil(this.player.blaster / config.value);
+          this.spawnFloatingText(gate.container.x, gate.container.y, config.label, '#FF3333');
+          sfxPenalty();
+          this.cameras.main.shake(100, 0.005);
+          break;
+
+        case 'penalty_sub': {
+          let toRemove = config.value;
+          // Remove from assault first, then blaster, then shield
+          const aRemove = Math.min(this.player.assault, toRemove);
+          this.player.assault -= aRemove;
+          toRemove -= aRemove;
+          const bRemove = Math.min(this.player.blaster, toRemove);
+          this.player.blaster -= bRemove;
+          toRemove -= bRemove;
+          this.player.shield = Math.max(0, this.player.shield - toRemove);
+          this.spawnFloatingText(gate.container.x, gate.container.y, config.label, '#FF3333');
+          sfxPenalty();
+          this.cameras.main.shake(100, 0.005);
+          break;
+        }
+      }
+    }
+
+    // Ensure at least 0
+    this.player.assault = Math.max(0, this.player.assault);
+    this.player.shield = Math.max(0, this.player.shield);
+    this.player.blaster = Math.max(0, this.player.blaster);
+
+    if (this.player.total <= 0) {
+      this.triggerGameOver();
+    } else {
+      this.updateBotSprites();
+      this.updateHUD();
+    }
+  }
+
+  // --- Floating text ---
+  spawnFloatingText(x, y, msg, color) {
+    const text = this.add.text(x, y, msg, {
+      fontSize: '20px', fontFamily: 'monospace', fontStyle: 'bold',
+      color: color, stroke: '#000000', strokeThickness: 3
+    }).setOrigin(0.5).setDepth(50);
+
+    this.tweens.add({
+      targets: text, y: y - 60, alpha: 0, duration: 800,
+      ease: 'Power2',
+      onComplete: () => text.destroy()
+    });
+  }
+
+  // --- Death particles ---
+  spawnDeathParticles(x, y, color) {
+    for (let i = 0; i < 8; i++) {
+      const p = this.add.graphics();
+      p.fillStyle(color, 1);
+      p.fillRect(-2, -2, 4, 4);
+      p.setPosition(x, y);
+
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 40 + Math.random() * 80;
+      const vx = Math.cos(angle) * speed;
+      const vy = Math.sin(angle) * speed;
+
+      this.particles.push({ gfx: p, vx, vy, life: 0.5 });
+    }
+  }
+
+  // --- Sniper attack ---
+  sniperAttack(enemy) {
+    const dmg = enemy.typeData.sniperDmg || 4;
+    // Visual: yellow beam from enemy to player area
+    const beam = this.add.graphics();
+    beam.lineStyle(3, COL_YELLOW, 0.8);
+    beam.lineBetween(enemy.container.x, enemy.container.y, this.playerContainer.x, this.playerContainer.y);
+    this.tweens.add({
+      targets: beam, alpha: 0, duration: 300,
+      onComplete: () => beam.destroy()
+    });
+
+    // Only full damage if same lane
+    const actualDmg = (enemy.lane === this.player.lane) ? dmg : Math.ceil(dmg * 0.3);
+
+    let toRemove = actualDmg;
+    const aRemove = Math.min(this.player.blaster, toRemove);
+    this.player.blaster -= aRemove;
+    toRemove -= aRemove;
+    const bRemove = Math.min(this.player.assault, toRemove);
+    this.player.assault -= bRemove;
+    toRemove -= bRemove;
+    this.player.shield = Math.max(0, this.player.shield - toRemove);
+
+    this.cameras.main.shake(150, 0.008);
+    this.spawnFloatingText(this.playerContainer.x, this.playerContainer.y - 30,
+      '-' + actualDmg, '#FFFF00');
+
+    if (this.player.total <= 0) {
+      this.triggerGameOver();
+    } else {
+      this.updateBotSprites();
+      this.updateHUD();
+    }
+  }
+
+  // --- Enemy base ---
+  spawnEnemyBase() {
+    if (this.enemyBaseSpawned) return;
+    this.enemyBaseSpawned = true;
+
+    const container = this.add.container(GAME_WIDTH / 2, -80);
+
+    const gfx = this.add.graphics();
+    // Fortress body
+    gfx.fillStyle(0x660000, 1);
+    gfx.fillRect(-60, -30, 120, 60);
+    // Towers
+    gfx.fillStyle(0x880000, 1);
+    gfx.fillRect(-70, -50, 25, 80);
+    gfx.fillRect(45, -50, 25, 80);
+    // Battlements
+    gfx.fillStyle(0xAA0000, 1);
+    for (let i = -60; i < 60; i += 20) {
+      gfx.fillRect(i, -40, 10, 12);
+    }
+    // Gate
+    gfx.fillStyle(0x330000, 1);
+    gfx.fillRoundedRect(-15, -10, 30, 40, 5);
+    // Glow
+    gfx.lineStyle(2, COL_RED, 0.5);
+    gfx.strokeRect(-62, -32, 124, 64);
+    container.add(gfx);
+
+    // HP bar
+    const hpBg = this.add.graphics();
+    hpBg.fillStyle(0x333333, 1);
+    hpBg.fillRect(-50, -55, 100, 8);
+    container.add(hpBg);
+
+    const hpBar = this.add.graphics();
+    container.add(hpBar);
+
+    const hpLabel = this.add.text(0, -55, 'ENEMY BASE', {
+      fontSize: '10px', fontFamily: 'monospace', color: '#FF6666'
+    }).setOrigin(0.5, 1);
+    container.add(hpLabel);
+
+    this.enemyBase = {
+      container,
+      hp: 30 + this.level * 15,
+      maxHp: 30 + this.level * 15,
+      hpBar,
+      active: true,
+      y: -80
+    };
+  }
+
+  updateEnemyBaseHP() {
+    if (!this.enemyBase) return;
+    const frac = Math.max(0, this.enemyBase.hp / this.enemyBase.maxHp);
+    this.enemyBase.hpBar.clear();
+    this.enemyBase.hpBar.fillStyle(COL_RED, 1);
+    this.enemyBase.hpBar.fillRect(-50, -55, 100 * frac, 8);
+  }
+
+  // --- Game over / victory ---
+  triggerGameOver() {
+    if (this.gameOver) return;
+    this.gameOver = true;
+    sfxGameOver();
+    this.cameras.main.shake(300, 0.02);
+    this.spawnDeathParticles(this.playerContainer.x, this.playerContainer.y, COL_CYAN);
+    this.time.delayedCall(1200, () => {
+      this.scene.start('GameOverScene', { level: this.level });
+    });
+  }
+
+  triggerVictory() {
+    if (this.levelComplete) return;
+    this.levelComplete = true;
+    sfxLevelWin();
+    this.cameras.main.flash(500, 0, 255, 255, true);
+    this.time.delayedCall(1500, () => {
+      this.scene.start('VictoryScene', {
+        level: this.level,
+        botsRemaining: this.player.total,
+        assault: this.player.assault,
+        shield: this.player.shield,
+        blaster: this.player.blaster,
+        stats: this.stats
+      });
+    });
+  }
+
+  // --- Main update loop ---
+  update(time, delta) {
+    if (this.gameOver || this.levelComplete) return;
+
+    const dt = delta / 1000;
+    const scrollDelta = this.scrollSpeed * dt * 60;
+
+    // Scroll background
+    this.gridOffset = (this.gridOffset + scrollDelta) % 80;
+    this.drawGrid();
+    this.drawLanes();
+
+    // Update distance
+    this.distanceTraveled += scrollDelta * 2;
+
+    // --- Spawn gates ---
+    if (this.distanceTraveled >= this.nextGateDistance && this.distanceTraveled < this.levelLength - 400) {
+      this.spawnGatePair();
+      this.nextGateDistance += GATE_SPAWN_INTERVAL + Math.random() * 200;
+    }
+
+    // --- Spawn enemies ---
+    if (this.distanceTraveled >= this.nextEnemyDistance && this.distanceTraveled < this.levelLength - 200) {
+      this.spawnEnemySquad();
+      this.nextEnemyDistance += ENEMY_SPAWN_INTERVAL + Math.random() * 300;
+    }
+
+    // --- Spawn power-ups ---
+    if (this.distanceTraveled >= this.nextPowerupDistance && this.distanceTraveled < this.levelLength - 300) {
+      this.spawnPowerupPickup();
+      this.nextPowerupDistance += POWERUP_SPAWN_INTERVAL + Math.random() * 500;
+    }
+
+    // --- Spawn enemy base near end ---
+    if (this.distanceTraveled >= this.levelLength - 600 && !this.enemyBaseSpawned) {
+      this.spawnEnemyBase();
+    }
+
+    // --- Update gates ---
+    for (const gate of this.gates) {
+      if (!gate.active) continue;
+      gate.y += scrollDelta;
+      gate.container.y = gate.y;
+
+      // Timing gate sweep
+      if (gate.config.isTiming && !gate.passed) {
+        const sweepSpeed = 0.8 * this.diffConfig.timingSpeed * dt;
+        gate.sweepPos += sweepSpeed * gate.sweepDir;
+        if (gate.sweepPos > 1) { gate.sweepPos = 1; gate.sweepDir = -1; }
+        if (gate.sweepPos < 0) { gate.sweepPos = 0; gate.sweepDir = 1; }
+
+        // Draw sweep bar
+        if (gate.sweepGfx) {
+          gate.sweepGfx.clear();
+          // Background bar
+          gate.sweepGfx.fillStyle(0x333333, 0.8);
+          gate.sweepGfx.fillRect(-30, 14, 60, 6);
+          // Green zone (center)
+          gate.sweepGfx.fillStyle(COL_GREEN, 0.5);
+          gate.sweepGfx.fillRect(-6, 14, 12, 6);
+          // Sweep indicator
+          gate.sweepGfx.fillStyle(COL_WHITE, 1);
+          const sweepX = -30 + gate.sweepPos * 60;
+          gate.sweepGfx.fillRect(sweepX - 2, 12, 4, 10);
+        }
+      }
+
+      // Check collision with player
+      if (!gate.passed && gate.lane === this.player.lane &&
+          Math.abs(gate.y - this.playerContainer.y) < 25) {
+        this.applyGateEffect(gate);
+        gate.active = false;
+        this.tweens.add({
+          targets: gate.container, alpha: 0, scaleX: 1.5, scaleY: 1.5,
+          duration: 200, onComplete: () => gate.container.destroy()
+        });
+      }
+
+      // Remove off-screen
+      if (gate.y > GAME_HEIGHT + 50) {
+        gate.active = false;
+        gate.container.destroy();
+      }
+    }
+
+    // --- Update enemies ---
+    for (const enemy of this.enemies) {
+      if (!enemy.active) continue;
+
+      // Movement (enemies move down toward player)
+      const moveSpeed = this.empActive ? 0 : enemy.speed * dt * 60;
+      enemy.y += scrollDelta + moveSpeed;
+      enemy.container.y = enemy.y;
+
+      // Sniper behavior
+      if (enemy.type === 'sniper' && !this.empActive) {
+        enemy.sniperCooldown -= delta;
+        if (enemy.sniperCooldown <= 0 && enemy.y > 50 && enemy.y < 500) {
+          // Start charging
+          enemy.chargeTime += dt;
+          if (enemy.chargeGfx) {
+            enemy.chargeGfx.clear();
+            const chargeRatio = Math.min(enemy.chargeTime / 1.5, 1);
+            enemy.chargeGfx.lineStyle(2, COL_YELLOW, 0.3 + chargeRatio * 0.7);
+            enemy.chargeGfx.strokeCircle(0, 0, 20 + chargeRatio * 15);
+            // Pulsing glow
+            if (Math.sin(time * 0.01) > 0) {
+              enemy.chargeGfx.fillStyle(COL_YELLOW, 0.1 * chargeRatio);
+              enemy.chargeGfx.fillCircle(0, 0, 25);
+            }
+          }
+          if (enemy.chargeTime >= 1.5) {
+            this.sniperAttack(enemy);
+            enemy.chargeTime = 0;
+            enemy.sniperCooldown = 3000 + Math.random() * 1500;
+            if (enemy.chargeGfx) enemy.chargeGfx.clear();
+          }
+        }
+      }
+
+      // Commander aura
+      if (enemy.type === 'commander' && enemy.auraGfx) {
+        enemy.auraGfx.clear();
+        const pulse = 0.3 + Math.sin(time * 0.005) * 0.15;
+        enemy.auraGfx.lineStyle(2, COL_PURPLE, pulse);
+        enemy.auraGfx.strokeCircle(0, 0, 30 + Math.sin(time * 0.003) * 5);
+      }
+
+      // Combat: check proximity to player
+      if (enemy.lane === this.player.lane &&
+          Math.abs(enemy.y - this.playerContainer.y) < 30 && enemy.count > 0) {
+        this.resolveCombat(enemy);
+      }
+
+      // Remove off-screen
+      if (enemy.y > GAME_HEIGHT + 60) {
+        enemy.active = false;
+        enemy.container.destroy();
+      }
+    }
+
+    // --- Update power-ups ---
+    for (const pu of this.powerups) {
+      if (!pu.active) continue;
+      pu.y += scrollDelta;
+      pu.container.y = pu.y;
+
+      // Collect
+      if (pu.lane === this.player.lane &&
+          Math.abs(pu.y - this.playerContainer.y) < 25) {
+        pu.active = false;
+        if (this.heldPowerup) {
+          // Overwrite warning
+          this.cameras.main.flash(100, 255, 100, 0, true);
+        }
+        this.heldPowerup = pu.type;
+        sfxPowerupGet();
+        this.updateHUD();
+        this.tweens.add({
+          targets: pu.container, alpha: 0, scaleX: 2, scaleY: 2,
+          duration: 200, onComplete: () => pu.container.destroy()
+        });
+      }
+
+      // Remove off-screen
+      if (pu.y > GAME_HEIGHT + 40) {
+        pu.active = false;
+        pu.container.destroy();
+      }
+    }
+
+    // --- Update enemy base ---
+    if (this.enemyBase && this.enemyBase.active) {
+      this.enemyBase.y += scrollDelta;
+      this.enemyBase.container.y = this.enemyBase.y;
+
+      // Combat with player
+      if (this.enemyBase.y > this.playerContainer.y - 60) {
+        // Player attacks base
+        const atkMul = this.overclockActive ? 2.0 : 1.0;
+        const playerAtk = (
+          this.player.assault * UNIT_TYPES.assault.attack +
+          this.player.shield * UNIT_TYPES.shield.attack +
+          this.player.blaster * UNIT_TYPES.blaster.attack
+        ) * atkMul * dt * 10;
+
+        this.enemyBase.hp -= playerAtk;
+        this.updateEnemyBaseHP();
+
+        if (this.enemyBase.hp <= 0) {
+          this.enemyBase.active = false;
+          this.spawnDeathParticles(this.enemyBase.container.x, this.enemyBase.container.y, COL_RED);
+          this.cameras.main.shake(300, 0.02);
+          this.triggerVictory();
+        }
+
+        // Base fights back (slowly damages player)
+        const baseDmg = (2 + this.level) * dt;
+        let toRemove = Math.ceil(baseDmg);
+        if (Math.random() < baseDmg - Math.floor(baseDmg)) {
+          const aRemove = Math.min(this.player.assault, 1);
+          this.player.assault -= aRemove;
+          if (aRemove === 0) {
+            const bRemove = Math.min(this.player.blaster, 1);
+            this.player.blaster -= bRemove;
+            if (bRemove === 0) this.player.shield = Math.max(0, this.player.shield - 1);
+          }
+          if (this.player.total <= 0) this.triggerGameOver();
+          else this.updateBotSprites();
+        }
+      }
+    }
+
+    // --- Update particles ---
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.gfx.destroy();
+        this.particles.splice(i, 1);
+        continue;
+      }
+      p.gfx.x += p.vx * dt;
+      p.gfx.y += p.vy * dt;
+      p.gfx.alpha = p.life * 2;
+      p.vy += 100 * dt; // gravity
+    }
+
+    // --- Clean up inactive objects ---
+    this.gates = this.gates.filter(g => g.active);
+    this.enemies = this.enemies.filter(e => e.active);
+    this.powerups = this.powerups.filter(p => p.active);
+
+    // --- Update HUD ---
+    this.updateHUD();
+
+    // --- Check level end (if base not spawned yet and distance exceeded) ---
+    if (this.distanceTraveled >= this.levelLength && !this.enemyBaseSpawned) {
+      this.spawnEnemyBase();
+    }
+  }
+}
+
+// ============================================================
+// === SCENE: Victory ===
+// ============================================================
+class VictoryScene extends Phaser.Scene {
+  constructor() { super({ key: 'VictoryScene' }); }
+
+  init(data) {
+    this.level = data.level || 1;
+    this.botsRemaining = data.botsRemaining || 0;
+    this.assault = data.assault || 0;
+    this.shield = data.shield || 0;
+    this.blaster = data.blaster || 0;
+    this.stats = data.stats || {};
+  }
+
+  create() {
+    this.cameras.main.setBackgroundColor(COL_BG);
+
+    this.add.text(GAME_WIDTH / 2, 80, 'LEVEL ' + this.level, {
+      fontSize: '24px', fontFamily: 'monospace', color: '#888888'
+    }).setOrigin(0.5);
+
+    this.add.text(GAME_WIDTH / 2, 130, 'VICTORY!', {
+      fontSize: '42px', fontFamily: 'monospace', color: '#00FFFF',
+      fontStyle: 'bold', stroke: '#003333', strokeThickness: 4
+    }).setOrigin(0.5);
+
+    // Stats
+    const statsLines = [
+      'Bots remaining: ' + this.botsRemaining,
+      '  Assault: ' + this.assault,
+      '  Shield: ' + this.shield,
+      '  Blaster: ' + this.blaster,
+      '',
+      'Gates passed: ' + (this.stats.gatesHit || 0),
+      'Enemies defeated: ' + (this.stats.enemiesDefeated || 0),
+    ];
+
+    if (this.stats.timingGatesTotal > 0) {
+      const pct = Math.round((this.stats.timingGatesHit / this.stats.timingGatesTotal) * 100);
+      statsLines.push('Timing accuracy: ' + pct + '%');
+    }
+
+    statsLines.forEach((line, i) => {
+      this.add.text(GAME_WIDTH / 2, 220 + i * 26, line, {
+        fontSize: '14px', fontFamily: 'monospace',
+        color: line.startsWith(' ') ? '#88AAAA' : '#CCCCCC'
+      }).setOrigin(0.5);
+    });
+
+    // Continue button
+    const btnY = 500;
+    const btnBg = this.add.graphics();
+    btnBg.fillStyle(COL_CYAN, 0.2);
+    btnBg.fillRoundedRect(GAME_WIDTH / 2 - 100, btnY - 20, 200, 50, 10);
+    btnBg.lineStyle(2, COL_CYAN, 1);
+    btnBg.strokeRoundedRect(GAME_WIDTH / 2 - 100, btnY - 20, 200, 50, 10);
+
+    const nextBtn = this.add.text(GAME_WIDTH / 2, btnY + 5, '[ NEXT LEVEL ]', {
+      fontSize: '22px', fontFamily: 'monospace', color: '#00FFFF', fontStyle: 'bold'
+    }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+
+    nextBtn.on('pointerdown', () => {
+      this.scene.start('GameScene', {
+        level: this.level + 1,
+        assault: this.assault,
+        shield: this.shield,
+        blaster: this.blaster
+      });
+    });
+
+    this.tweens.add({
+      targets: nextBtn, alpha: 0.5, duration: 800,
+      yoyo: true, repeat: -1, ease: 'Sine.easeInOut'
+    });
+
+    // Keyboard
+    this.input.keyboard.on('keydown-SPACE', () => {
+      this.scene.start('GameScene', {
+        level: this.level + 1,
+        assault: this.assault,
+        shield: this.shield,
+        blaster: this.blaster
+      });
+    });
+  }
+}
+
+// ============================================================
+// === SCENE: GameOver ===
+// ============================================================
+class GameOverScene extends Phaser.Scene {
+  constructor() { super({ key: 'GameOverScene' }); }
+
+  init(data) {
+    this.level = data.level || 1;
+  }
+
+  create() {
+    this.cameras.main.setBackgroundColor(COL_BG);
+
+    this.add.text(GAME_WIDTH / 2, 150, 'SYSTEM', {
+      fontSize: '32px', fontFamily: 'monospace', color: '#FF3333',
+      fontStyle: 'bold'
+    }).setOrigin(0.5);
+
+    this.add.text(GAME_WIDTH / 2, 210, 'FAILURE', {
+      fontSize: '48px', fontFamily: 'monospace', color: '#FF3333',
+      fontStyle: 'bold', stroke: '#330000', strokeThickness: 4
+    }).setOrigin(0.5);
+
+    this.add.text(GAME_WIDTH / 2, 290, 'All units lost on Level ' + this.level, {
+      fontSize: '14px', fontFamily: 'monospace', color: '#AA6666'
+    }).setOrigin(0.5);
+
+    // Retry button
+    const btnY = 420;
+    const btnBg = this.add.graphics();
+    btnBg.fillStyle(COL_RED, 0.2);
+    btnBg.fillRoundedRect(GAME_WIDTH / 2 - 80, btnY - 20, 160, 50, 10);
+    btnBg.lineStyle(2, COL_RED, 1);
+    btnBg.strokeRoundedRect(GAME_WIDTH / 2 - 80, btnY - 20, 160, 50, 10);
+
+    const retryBtn = this.add.text(GAME_WIDTH / 2, btnY + 5, '[ RETRY ]', {
+      fontSize: '24px', fontFamily: 'monospace', color: '#FF3333', fontStyle: 'bold'
+    }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+
+    retryBtn.on('pointerdown', () => {
+      this.scene.start('GameScene', { level: 1 });
+    });
+
+    this.tweens.add({
+      targets: retryBtn, alpha: 0.4, duration: 800,
+      yoyo: true, repeat: -1, ease: 'Sine.easeInOut'
+    });
+
+    // Menu button
+    const menuBtnY = 510;
+    const menuBg = this.add.graphics();
+    menuBg.fillStyle(0x333333, 0.3);
+    menuBg.fillRoundedRect(GAME_WIDTH / 2 - 80, menuBtnY - 18, 160, 45, 10);
+    menuBg.lineStyle(1, 0x666666, 0.5);
+    menuBg.strokeRoundedRect(GAME_WIDTH / 2 - 80, menuBtnY - 18, 160, 45, 10);
+
+    const menuBtn = this.add.text(GAME_WIDTH / 2, menuBtnY + 5, '[ MENU ]', {
+      fontSize: '20px', fontFamily: 'monospace', color: '#888888'
+    }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+
+    menuBtn.on('pointerdown', () => {
+      this.scene.start('MenuScene');
+    });
+
+    // Keyboard
+    this.input.keyboard.on('keydown-SPACE', () => {
+      this.scene.start('GameScene', { level: 1 });
+    });
+  }
+}
+
+// ============================================================
+// === PHASER GAME INIT ===
+// ============================================================
+const config = {
+  type: Phaser.AUTO,
+  width: GAME_WIDTH,
+  height: GAME_HEIGHT,
+  backgroundColor: '#050A1A',
+  scene: [MenuScene, GameScene, VictoryScene, GameOverScene],
+  scale: {
+    mode: Phaser.Scale.FIT,
+    autoCenter: Phaser.Scale.CENTER_BOTH
+  },
+  parent: 'game-container',
+  input: {
+    activePointers: 2
+  }
+};
+
+const game = new Phaser.Game(config);
+  </script>
+</body>
+</html>
